@@ -8,6 +8,8 @@ Author: Zheng Qixiang (Optimized by Assistant)
 
 import os
 import sys
+import atexit
+import re
 import shutil
 import platform
 import zipfile
@@ -220,14 +222,38 @@ def get_subprocess_args():
         return {"startupinfo": si, "creationflags": subprocess.CREATE_NO_WINDOW}
     return {}
 
+def _get_macos_free_ram_gb() -> float:
+    """获取 macOS 可用内存 (GB)：优先使用 psutil，否则解析 vm_stat。"""
+    try:
+        import psutil
+        return psutil.virtual_memory().available / (1024**3)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["vm_stat"], text=True, stderr=subprocess.DEVNULL)
+        page_match = re.search(r"page size of (\d+) bytes", out)
+        page_size = int(page_match.group(1)) if page_match else 4096
+        reclaimable_pages = 0
+        for key in ("Pages free", "Pages inactive", "Pages speculative"):
+            m = re.search(rf"{key}:\s+(\d+)\.", out)
+            if m:
+                reclaimable_pages += int(m.group(1))
+        if reclaimable_pages > 0:
+            return (reclaimable_pages * page_size) / (1024**3)
+    except Exception:
+        pass
+    return 4.0
+
 def get_free_ram_gb():
     """
     获取当前系统可用内存 (GB)。
     Windows: 使用 GlobalMemoryStatusEx API 获取精确值。
+    macOS (Darwin): 优先 psutil，回退 vm_stat 解析可回收内存。
     Others: 返回默认保守值 (4GB)，防止非 Win 系统崩溃。
     """
     try:
-        if platform.system() == "Windows":
+        sys_name = platform.system()
+        if sys_name == "Windows":
             class MEMORYSTATUSEX(ctypes.Structure):
                 _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), 
                             ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong), 
@@ -238,6 +264,8 @@ def get_free_ram_gb():
             stat.dwLength = ctypes.sizeof(stat)
             ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
             return stat.ullAvailPhys / (1024**3)
+        elif sys_name == "Darwin":
+            return _get_macos_free_ram_gb()
         else:
             return 4.0 
     except Exception:
@@ -261,21 +289,47 @@ except ImportError:
     class DnDWindow(ctk.CTk): pass 
     HAS_DND = False 
 
+_mac_caffeinate_proc = None
+
+def _cleanup_caffeinate():
+    global _mac_caffeinate_proc
+    if _mac_caffeinate_proc is not None and _mac_caffeinate_proc.poll() is None:
+        try:
+            _mac_caffeinate_proc.terminate()
+        except Exception:
+            pass
+    _mac_caffeinate_proc = None
+
+atexit.register(_cleanup_caffeinate)
+
 def set_execution_state(enable=True):
     """
-    Windows 电源管理控制。
-    enable=True: 阻止系统进入睡眠（编码时）。
-    enable=False: 恢复系统默认电源策略。
+    跨平台电源管理控制（阻止系统在批量编码期间进入睡眠）。
+    Windows: SetThreadExecutionState
+    macOS (Darwin): caffeinate -i -s -w <pid>
     """
-    if platform.system() != "Windows": return
+    global _mac_caffeinate_proc
+    sys_name = platform.system()
     try:
-        if enable: 
-            # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
-        else: 
-            # ES_CONTINUOUS
-            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
-    except Exception: pass
+        if sys_name == "Windows":
+            if enable:
+                # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
+            else:
+                # ES_CONTINUOUS
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+        elif sys_name == "Darwin":
+            if enable:
+                if _mac_caffeinate_proc is None or _mac_caffeinate_proc.poll() is not None:
+                    _mac_caffeinate_proc = subprocess.Popen(
+                        ["caffeinate", "-i", "-s", "-w", str(os.getpid())],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+            else:
+                _cleanup_caffeinate()
+    except Exception:
+        pass
 
 def check_ffmpeg():
     """验证 FFmpeg 二进制是否可执行"""

@@ -1,0 +1,6 @@
+customtkinter
+tkinterdnd2
+pillow
+packaging
+darkdetect
+psutil

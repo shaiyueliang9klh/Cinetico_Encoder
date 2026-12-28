@@ -209,3 +209,6 @@ __marimo__/
 
 ffmpeg.exe
 ffprobe.exe
+
+# macOS
+.DS_Store
