@@ -105,7 +105,16 @@ pip3 install -r requirements.txt
 
 3. **Run / 启动程序**：
 ```bash
+# Cross-platform / 通用启动
 python3 Cinetico_Encoder.py
+
+# macOS One-Click Launcher (auto creates .venv & installs deps) / macOS 一键启动
+./Launch_macOS.command
+```
+
+4. **Run Automated Tests / 运行自动化测试**：
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 

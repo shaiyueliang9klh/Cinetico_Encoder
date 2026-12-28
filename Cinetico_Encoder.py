@@ -9,6 +9,7 @@ Author: Zheng Qixiang (Optimized by Assistant)
 import os
 import sys
 import atexit
+import gc
 import re
 import shutil
 import platform
@@ -25,35 +26,119 @@ import http.server
 import socketserver
 import socket  # 用于单实例锁和端口安全
 import string  # 用于磁盘盘符遍历
+import queue
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from collections import deque
 from http import HTTPStatus
-import queue                       # [PyArchitect Fix] 提升为全局导入以解决作用域问题
-from typing import Callable, Any   # [PyArchitect Fix] 补充类型提示所需依赖
+from typing import Callable, Any, Optional, List, Tuple, Dict
+
+# =========================================================================
+# [Module 0] Cross-Platform System & Typography Constants
+# 功能：统一 macOS / Windows / Linux 字体层级与媒体二进制路径解析
+# =========================================================================
+
+SYS_PLATFORM = platform.system()
+
+if SYS_PLATFORM == "Windows":
+    FONT_SANS = "Microsoft YaHei UI"
+    FONT_TITLE_FAMILY = "Segoe UI Black"
+    FONT_MONO = "Consolas"
+    FONT_NUMERIC = "Impact"
+    FONT_EMOJI = "Segoe UI Emoji"
+elif SYS_PLATFORM == "Darwin":
+    FONT_SANS = "PingFang SC"
+    FONT_TITLE_FAMILY = "Helvetica Neue"
+    FONT_MONO = "Menlo"
+    FONT_NUMERIC = "Avenir Next Condensed"
+    FONT_EMOJI = "Apple Color Emoji"
+else:
+    FONT_SANS = "Noto Sans CJK SC"
+    FONT_TITLE_FAMILY = "DejaVu Sans"
+    FONT_MONO = "DejaVu Sans Mono"
+    FONT_NUMERIC = "DejaVu Sans"
+    FONT_EMOJI = "Noto Color Emoji"
 
 # =========================================================================
 # [Module 1] Environment Initialization & Dependency Management
-# 功能：自动检测 Python 依赖库与 FFmpeg 二进制环境，缺失时自动下载/安装
+# 功能：自动检测 Python 依赖库与 FFmpeg/FFprobe 二进制环境，缺失时自动下载/安装
 # =========================================================================
 
-# 全局常量定义
 FFMPEG_PATH = "ffmpeg"
 FFPROBE_PATH = "ffprobe"
 
-from typing import Callable, Optional
 
-def check_and_install_dependencies(status_cb: Optional[Callable[[str], None]] = None, 
+def _find_binary(name: str, bin_dir: str) -> str:
+    """独立解析单个媒体二进制路径（bin/ -> PATH -> Homebrew）。"""
+    exe_name = f"{name}.exe" if SYS_PLATFORM == "Windows" else name
+    candidates = [
+        os.path.join(bin_dir, exe_name),
+    ]
+    found_in_path = shutil.which(name)
+    if found_in_path:
+        candidates.append(found_in_path)
+    if SYS_PLATFORM == "Darwin":
+        candidates.extend([
+            os.path.join("/opt/homebrew/bin", name),
+            os.path.join("/usr/local/bin", name),
+        ])
+    for path in candidates:
+        if path and os.path.isfile(path):
+            if SYS_PLATFORM != "Windows":
+                try:
+                    os.chmod(path, 0o755)
+                except OSError:
+                    pass
+            return path
+    return name
+
+
+def resolve_media_binaries() -> Tuple[str, str]:
+    """独立解析 FFmpeg 与 FFprobe 路径，避免 bin/ 仅有 ffmpeg 时 ffprobe 失效。"""
+    global FFMPEG_PATH, FFPROBE_PATH
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    bin_dir = os.path.join(base_dir, "bin")
+    FFMPEG_PATH = _find_binary("ffmpeg", bin_dir)
+    FFPROBE_PATH = _find_binary("ffprobe", bin_dir)
+    return FFMPEG_PATH, FFPROBE_PATH
+
+
+def _ensure_bootstrap_packages() -> None:
+    """在导入 CustomTkinter 前检查核心第三方包，防止纯净环境直接 ModuleNotFoundError。"""
+    if getattr(sys, "frozen", False):
+        return
+    required = [
+        ("customtkinter", "customtkinter"),
+        ("PIL", "pillow"),
+        ("packaging", "packaging"),
+        ("darkdetect", "darkdetect"),
+        ("psutil", "psutil"),
+    ]
+    for import_name, package_name in required:
+        if importlib.util.find_spec(import_name) is None:
+            try:
+                subprocess.check_call([
+                    sys.executable, "-m", "pip", "install", package_name,
+                    "-i", "https://pypi.tuna.tsinghua.edu.cn/simple",
+                ])
+            except Exception as e:
+                print(f"[Bootstrap Warning] Failed to install {package_name}: {e}")
+
+
+# 模块加载时立即解析一次媒体二进制路径
+resolve_media_binaries()
+
+
+def check_and_install_dependencies(status_cb: Optional[Callable[[str], None]] = None,
                                    progress_cb: Optional[Callable[[float], None]] = None) -> None:
     """
     环境自检函数 (支持异步状态回调)。
     1. 检查并自动安装缺失的 Python 库。
-    2. 检查 FFmpeg，若不存在则自动下载解压，并通过回调实时更新 UI。
+    2. 独立解析 FFmpeg 与 FFprobe；若缺失则自动下载解压。
     """
     global FFMPEG_PATH, FFPROBE_PATH
-    
+
     def _report_status(msg: str) -> None:
-        """内部状态报告器：同时输出到控制台与 UI 回调"""
         print(msg)
         if status_cb:
             status_cb(msg)
@@ -61,106 +146,111 @@ def check_and_install_dependencies(status_cb: Optional[Callable[[str], None]] = 
     # 1. 冻结环境检测 (打包模式)
     if getattr(sys, 'frozen', False):
         _report_status("Frozen env detected, skipping pip...")
-        bundle_dir = sys._MEIPASS 
-        target_ffmpeg = os.path.join(bundle_dir, "bin", "ffmpeg")
-        if os.path.exists(target_ffmpeg):
-            FFMPEG_PATH = target_ffmpeg
-            try: os.chmod(target_ffmpeg, 0o755)
-            except: pass
+        bundle_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+        bin_dir = os.path.join(bundle_dir, "bin")
+        FFMPEG_PATH = _find_binary("ffmpeg", bin_dir)
+        FFPROBE_PATH = _find_binary("ffprobe", bin_dir)
         return
 
-    # 2. Python 依赖库检查
+    # 2. Python 依赖库检查 (已移除标准库 uuid，补充 psutil)
     required_packages = [
-        ("customtkinter", "customtkinter"), ("tkinterdnd2", "tkinterdnd2"),
-        ("PIL", "pillow"), ("packaging", "packaging"),
-        ("uuid", "uuid"), ("darkdetect", "darkdetect") 
+        ("customtkinter", "customtkinter"),
+        ("tkinterdnd2", "tkinterdnd2"),
+        ("PIL", "pillow"),
+        ("packaging", "packaging"),
+        ("darkdetect", "darkdetect"),
+        ("psutil", "psutil"),
     ]
-    
+
     _report_status("Checking Python Dependencies...")
     for import_name, package_name in required_packages:
         if importlib.util.find_spec(import_name) is None:
             _report_status(f"Installing {package_name}...")
             try:
                 subprocess.check_call([
-                    sys.executable, "-m", "pip", "install", package_name, 
-                    "-i", "https://pypi.tuna.tsinghua.edu.cn/simple"
+                    sys.executable, "-m", "pip", "install", package_name,
+                    "-i", "https://pypi.tuna.tsinghua.edu.cn/simple",
                 ])
             except subprocess.CalledProcessError:
                 _report_status(f"ERR: Failed to install {package_name}")
 
-    # 3. FFmpeg 二进制检查与下载
+    # 3. 独立解析 FFmpeg & FFprobe
     _report_status("Checking Core Engine...")
     base_dir = os.path.dirname(os.path.abspath(__file__))
     bin_dir = os.path.join(base_dir, "bin")
     os.makedirs(bin_dir, exist_ok=True)
 
-    system_name = platform.system()
-    if system_name == "Windows":
-        target_ffmpeg, target_ffprobe = os.path.join(bin_dir, "ffmpeg.exe"), os.path.join(bin_dir, "ffprobe.exe")
-        url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-    elif system_name == "Darwin":
-        target_ffmpeg, target_ffprobe = os.path.join(bin_dir, "ffmpeg"), os.path.join(bin_dir, "ffprobe")
-        url = "https://evermeet.cx/ffmpeg/ffmpeg-6.0.zip" 
-    else:
+    ffmpeg_path, ffprobe_path = resolve_media_binaries()
+    ffmpeg_ok = os.path.isfile(ffmpeg_path) or bool(shutil.which(ffmpeg_path))
+    ffprobe_ok = os.path.isfile(ffprobe_path) or bool(shutil.which(ffprobe_path))
+    if ffmpeg_ok and ffprobe_ok:
         return
 
-    # 路径判定
-    if os.path.exists(target_ffmpeg):
-        FFMPEG_PATH, FFPROBE_PATH = target_ffmpeg, target_ffprobe
-        return
-    elif shutil.which("ffmpeg"):
-        FFMPEG_PATH, FFPROBE_PATH = "ffmpeg", "ffprobe"
+    if SYS_PLATFORM == "Windows":
+        target_ffmpeg, target_ffprobe = os.path.join(bin_dir, "ffmpeg.exe"), os.path.join(bin_dir, "ffprobe.exe")
+        url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+    elif SYS_PLATFORM == "Darwin":
+        target_ffmpeg, target_ffprobe = os.path.join(bin_dir, "ffmpeg"), os.path.join(bin_dir, "ffprobe")
+        url = "https://evermeet.cx/ffmpeg/ffmpeg-6.0.zip"
+    else:
         return
 
     # 下载逻辑
     _report_status("Downloading FFmpeg...")
     try:
         zip_path = os.path.join(bin_dir, "ffmpeg_temp.zip")
-        
-        # 核心：将 urllib 的进度钩子转化为 UI 的进度条与状态文字
+
         def progress_hook(count: int, block_size: int, total_size: int) -> None:
             if total_size > 0:
                 percent = (count * block_size) / total_size
                 final_pct = min(1.0, percent)
-                # 更新 UI 状态文字与底部的物理进度条
-                if status_cb: status_cb(f"DOWNLOADING FFMPEG... {int(final_pct * 100)}%")
-                if progress_cb: progress_cb(final_pct)
-        
+                if status_cb:
+                    status_cb(f"DOWNLOADING FFMPEG... {int(final_pct * 100)}%")
+                if progress_cb:
+                    progress_cb(final_pct)
+
         urllib.request.urlretrieve(url, zip_path, reporthook=progress_hook)
-        
+
         _report_status("Extracting Engine...")
-        if progress_cb: progress_cb(0.0) # 进度条重置，准备解压动画 (可选)
-        
+        if progress_cb:
+            progress_cb(0.0)
+
         with zipfile.ZipFile(zip_path, 'r') as zip_ref:
             for file in zip_ref.namelist():
                 filename = os.path.basename(file)
-                if "ffmpeg" in filename and not filename.endswith(".html"):
-                        source = zip_ref.open(file)
-                        t_file = target_ffmpeg if "ffmpeg" in filename else target_ffprobe
-                        if "ffmpeg" in filename.lower() or "ffprobe" in filename.lower():
-                            with open(t_file, "wb") as f_out: shutil.copyfileobj(source, f_out)
+                lower = filename.lower()
+                if filename.endswith(".html") or not filename:
+                    continue
+                if "ffmpeg" in lower and not os.path.isfile(target_ffmpeg):
+                    with zip_ref.open(file) as source, open(target_ffmpeg, "wb") as f_out:
+                        shutil.copyfileobj(source, f_out)
+                elif "ffprobe" in lower and not os.path.isfile(target_ffprobe):
+                    with zip_ref.open(file) as source, open(target_ffprobe, "wb") as f_out:
+                        shutil.copyfileobj(source, f_out)
 
-        try: os.remove(zip_path)
-        except: pass
-        
-        if system_name == "Darwin":
-            os.chmod(target_ffmpeg, 0o755)
-            if os.path.exists(target_ffprobe): os.chmod(target_ffprobe, 0o755)
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
 
-        FFMPEG_PATH, FFPROBE_PATH = target_ffmpeg, target_ffprobe
+        resolve_media_binaries()
         _report_status("Engine Deployed.")
-        
+
     except Exception as e:
         _report_status(f"ERR: FFmpeg DL Failed - {e}")
 
+
+# 仅在直接运行时先执行依赖预检，确保测试脚本 import 时不会触发 pip
+if __name__ == "__main__":
+    _ensure_bootstrap_packages()
 
 # =========================================================================
 # [Module 2] Core Application Logic & UI
 # 功能：主程序逻辑，包含 GUI 构建、任务调度、硬件监控与 FFmpeg 封装
 # =========================================================================
 
-import customtkinter as ctk  
-import tkinter as tk         
+import customtkinter as ctk
+import tkinter as tk
 from tkinter import filedialog, messagebox
 
 # --- GUI 配置与主题适配 ---
@@ -279,15 +369,23 @@ SAFE_RAM_RESERVE = 6.0  # 保留给系统的最小安全内存
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
     class DnDWindow(ctk.CTk, TkinterDnD.DnDWrapper):
-        """支持文件拖拽的主窗口基类"""
+        """支持文件拖拽的主窗口基类（安全降级）"""
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self.TkdndVersion = TkinterDnD._require(self)
-    HAS_DND = True 
+            self.dnd_enabled = False
+            try:
+                self.TkdndVersion = TkinterDnD._require(self)
+                self.dnd_enabled = True
+            except Exception as e:
+                print(f"[DnD Warning] Drag-and-drop unavailable, continuing without it: {e}")
+    HAS_DND = True
 except ImportError:
-    # 优雅降级：如果库缺失，回退到普通窗口
-    class DnDWindow(ctk.CTk): pass 
-    HAS_DND = False 
+    class DnDWindow(ctk.CTk):
+        """优雅降级：缺少 tkinterdnd2 时使用普通窗口"""
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.dnd_enabled = False
+    HAS_DND = False
 
 _mac_caffeinate_proc = None
 
@@ -336,22 +434,156 @@ def check_ffmpeg():
     try:
         subprocess.run([FFMPEG_PATH, "-version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
         return True
-    except Exception: return False
+    except Exception:
+        return False
 
-# [PyArchitect Fix] 恢复 Windows 底层磁盘类型检测
-# 必须导入 ctypes 库 (如果在文件头部已导入，此处可省略，但建议保留以确保模块独立性)
-import ctypes
-from typing import Optional
+
+def build_ffmpeg_command(
+    ffmpeg_path: str,
+    input_video_source: str,
+    task_file: str,
+    output_file: str,
+    codec_sel: str = "H.264",
+    using_gpu: bool = True,
+    hybrid_mode: bool = False,
+    use_10bit: bool = False,
+    target_crf: int = 28,
+    has_audio: bool = True,
+    keep_meta: bool = True,
+    is_network_stream: bool = False,
+    force_cpu_decode: bool = False,
+    target_platform: Optional[str] = None,
+) -> Tuple[List[str], bool, bool]:
+    """
+    跨平台构建统一的 FFmpeg 编码命令。
+    返回: (cmd, final_hw_encode, allow_hw_decode_input)
+    """
+    sys_name = target_platform or SYS_PLATFORM
+    final_hw_encode = using_gpu
+    allow_hw_decode_input = using_gpu
+
+    if hybrid_mode:
+        allow_hw_decode_input = False
+    if force_cpu_decode and sys_name == "Windows":
+        allow_hw_decode_input = False
+
+    # 编码器选择（Mac 无硬件 AV1 时自动回退 CPU libsvtav1）
+    if final_hw_encode:
+        if sys_name == "Darwin":
+            if "H.264" in codec_sel:
+                v_codec = "h264_videotoolbox"
+            elif "H.265" in codec_sel:
+                v_codec = "hevc_videotoolbox"
+            else:
+                v_codec = "libsvtav1"
+                final_hw_encode = False
+                allow_hw_decode_input = False
+        else:
+            if "H.264" in codec_sel:
+                v_codec = "h264_nvenc"
+            elif "H.265" in codec_sel:
+                v_codec = "hevc_nvenc"
+            else:
+                v_codec = "av1_nvenc"
+    else:
+        if "H.264" in codec_sel:
+            v_codec = "libx264"
+        elif "H.265" in codec_sel:
+            v_codec = "libx265"
+        else:
+            v_codec = "libsvtav1"
+
+    cmd: List[str] = [ffmpeg_path, "-y"]
+
+    if allow_hw_decode_input:
+        if sys_name == "Darwin":
+            cmd.extend(["-hwaccel", "videotoolbox"])
+        else:
+            cmd.extend(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-threads", "4"])
+
+    if is_network_stream:
+        cmd.extend(["-probesize", "100M", "-analyzeduration", "100M"])
+
+    cmd.extend(["-i", input_video_source])
+
+    if has_audio and is_network_stream:
+        cmd.extend(["-i", task_file])
+        cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+    else:
+        cmd.extend(["-map", "0:v:0"])
+        if has_audio:
+            cmd.extend(["-map", "0:a:0"])
+
+    cmd.extend(["-c:v", v_codec])
+
+    # H.264 硬件编码不支持 10-bit
+    if final_hw_encode and "H.264" in codec_sel and use_10bit:
+        use_10bit = False
+
+    if final_hw_encode:
+        if sys_name == "Darwin":
+            mac_quality = max(20, min(100, int(100 - (target_crf * 2.2))))
+            cmd.extend(["-q:v", str(mac_quality)])
+            if use_10bit:
+                cmd.extend(["-pix_fmt", "p010le"])
+                if "H.265" in codec_sel:
+                    cmd.extend(["-profile:v", "main10"])
+            else:
+                cmd.extend(["-pix_fmt", "yuv420p"])
+        else:
+            if use_10bit:
+                if allow_hw_decode_input:
+                    cmd.extend(["-vf", "scale_cuda=format=p010le"])
+                else:
+                    cmd.extend(["-pix_fmt", "p010le"])
+            else:
+                if allow_hw_decode_input:
+                    cmd.extend(["-vf", "scale_cuda=format=yuv420p"])
+                else:
+                    cmd.extend(["-pix_fmt", "yuv420p"])
+            cmd.extend(["-rc", "vbr", "-cq", str(target_crf), "-b:v", "0"])
+            if "AV1" not in codec_sel:
+                cmd.extend(["-preset", "p4"])
+    else:
+        if use_10bit:
+            cmd.extend(["-pix_fmt", "yuv420p10le"])
+        else:
+            cmd.extend(["-pix_fmt", "yuv420p"])
+        if v_codec == "libsvtav1":
+            cmd.extend(["-crf", str(target_crf), "-preset", "6"])
+        else:
+            cmd.extend(["-crf", str(target_crf), "-preset", "medium"])
+
+    # HEVC 统一写入 hvc1 标签，确保 macOS QuickTime / Safari / Windows 完美兼容
+    if "H.265" in codec_sel:
+        cmd.extend(["-tag:v", "hvc1"])
+
+    if has_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", "320k"])
+    if keep_meta:
+        cmd.extend(["-map_metadata", "0"])
+    cmd.extend(["-progress", "pipe:1", "-nostats", output_file])
+
+    return cmd, final_hw_encode, allow_hw_decode_input
+
+
+def get_priority_subprocess_kwargs(priority_label: str) -> Dict[str, Any]:
+    """根据前端 PRIORITY 选项返回跨平台进程优先级启动参数。"""
+    kwargs = get_subprocess_args()
+    label = (priority_label or "").upper()
+    if SYS_PLATFORM == "Windows":
+        if "HIGH" in label:
+            flag = getattr(subprocess, "HIGH_PRIORITY_CLASS", 0x00000080)
+        elif "ABOVE" in label:
+            flag = getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0x00008000)
+        else:
+            flag = getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0x00000020)
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | flag
+    return kwargs
+
 
 # 磁盘类型缓存（避免重复调用耗时的 Win32 API）
-drive_type_cache: dict[str, bool] = {}
-
-import subprocess
-import os
-import platform
-import string
-import ctypes
-from typing import List, Tuple, Optional, Dict
+drive_type_cache: Dict[str, bool] = {}
 
 class DiskManager:
     """
@@ -610,9 +842,9 @@ class MonitorChannel(ctk.CTkFrame):
         head = ctk.CTkFrame(self, fg_color="transparent", height=25)
         head.pack(fill="x", padx=15, pady=(10,0))
         
-        self.lbl_title = ctk.CTkLabel(head, text=f"通道 {ch_id} · 空闲", font=("微软雅黑", 12, "bold"), text_color=COLOR_TEXT_SUB)
+        self.lbl_title = ctk.CTkLabel(head, text=f"通道 {ch_id} · 空闲", font=(FONT_SANS, 12, "bold"), text_color=COLOR_TEXT_SUB)
         self.lbl_title.pack(side="left")
-        self.lbl_info = ctk.CTkLabel(head, text="等待任务...", font=("Arial", 11), text_color=COLOR_TEXT_HINT)
+        self.lbl_info = ctk.CTkLabel(head, text="等待任务...", font=(FONT_SANS, 11), text_color=COLOR_TEXT_HINT)
         self.lbl_info.pack(side="right")
         
         # 中部：示波器
@@ -631,18 +863,18 @@ class MonitorChannel(ctk.CTkFrame):
         btm.grid_columnconfigure(4, weight=0) # 进度百分比
         
         # FPS 值：锚点设为 se (右下)，紧贴单位
-        self.lbl_fps = ctk.CTkLabel(btm, text="--", font=("Impact", 20), text_color=COLOR_TEXT_HINT, width=42, anchor="se")
+        self.lbl_fps = ctk.CTkLabel(btm, text="--", font=(FONT_NUMERIC, 20), text_color=COLOR_TEXT_HINT, width=42, anchor="se")
         self.lbl_fps.grid(row=0, column=0, sticky="s", pady=0) 
         
         # FPS 单位：微调 pady=(0, 4) 抬升小字，对齐大字的基线
-        ctk.CTkLabel(btm, text="FPS", font=("Arial", 10, "bold"), text_color=COLOR_TEXT_HINT, anchor="sw").grid(row=0, column=1, sticky="s", padx=(4, 0), pady=(0, 4))
+        ctk.CTkLabel(btm, text="FPS", font=(FONT_SANS, 10, "bold"), text_color=COLOR_TEXT_HINT, anchor="sw").grid(row=0, column=1, sticky="s", padx=(4, 0), pady=(0, 4))
         
         # ETA 时间预估
-        self.lbl_eta = ctk.CTkLabel(btm, text="ETA: --:--", font=("Consolas", 12), text_color=COLOR_TEXT_SUB, anchor="se")
+        self.lbl_eta = ctk.CTkLabel(btm, text="ETA: --:--", font=(FONT_MONO, 12), text_color=COLOR_TEXT_SUB, anchor="se")
         self.lbl_eta.grid(row=0, column=3, sticky="s", padx=(0, 15), pady=(0, 3))
 
         # 进度指示：锚点 se (右下)
-        self.lbl_prog = ctk.CTkLabel(btm, text="0%", font=("Arial", 16, "bold"), text_color=COLOR_TEXT_MAIN, anchor="se")
+        self.lbl_prog = ctk.CTkLabel(btm, text="0%", font=(FONT_SANS, 16, "bold"), text_color=COLOR_TEXT_MAIN, anchor="se")
         self.lbl_prog.grid(row=0, column=4, sticky="s", pady=(0, 1))
 
         self.is_active = False
@@ -740,10 +972,10 @@ class ToastNotification(ctk.CTkFrame):
         super().__init__(master, fg_color=bg_tuple, corner_radius=20, border_width=1, border_color="#555")
         self.place(relx=0.5, rely=0.88, anchor="center")
         
-        self.lbl_icon = ctk.CTkLabel(self, text=icon, font=("Segoe UI Emoji", 16))
+        self.lbl_icon = ctk.CTkLabel(self, text=icon, font=(FONT_EMOJI, 16))
         self.lbl_icon.pack(side="left", padx=(15, 5), pady=8)
         
-        self.lbl_text = ctk.CTkLabel(self, text=text, font=("微软雅黑", 12, "bold"), text_color=text_color_tuple)
+        self.lbl_text = ctk.CTkLabel(self, text=text, font=(FONT_SANS, 12, "bold"), text_color=text_color_tuple)
         self.lbl_text.pack(side="left", padx=(0, 20), pady=8)
         self.lift()
         self.after(10, self.fade_in)
@@ -754,11 +986,6 @@ class ToastNotification(ctk.CTkFrame):
     def destroy_toast(self):
         self.destroy()
 
-from collections import deque
-import customtkinter as ctk
-import os
-import platform
-import subprocess
 
 class TaskCard(ctk.CTkFrame):
     """
@@ -783,14 +1010,14 @@ class TaskCard(ctk.CTkFrame):
         except: self.file_size_gb = 0.0
         
         # 序号
-        self.lbl_index = ctk.CTkLabel(self, text=f"{index:02d}", font=("Impact", 22), 
+        self.lbl_index = ctk.CTkLabel(self, text=f"{index:02d}", font=(FONT_NUMERIC, 22), 
                                       text_color=COLOR_TEXT_HINT, width=50, anchor="center")
         self.lbl_index.grid(row=0, column=0, rowspan=2, padx=(5, 5), pady=0) 
         
         # 文件名
         name_frame = ctk.CTkFrame(self, fg_color="transparent")
         name_frame.grid(row=0, column=1, sticky="sw", padx=0, pady=(8, 0)) 
-        ctk.CTkLabel(name_frame, text=os.path.basename(filepath), font=("微软雅黑", 12, "bold"), 
+        ctk.CTkLabel(name_frame, text=os.path.basename(filepath), font=(FONT_SANS, 12, "bold"), 
                      text_color=COLOR_TEXT_MAIN, anchor="w").pack(side="left")
         
         # 按钮区容器
@@ -802,16 +1029,16 @@ class TaskCard(ctk.CTkFrame):
         
         # [新增] 查看日志按钮
         self.btn_log = ctk.CTkButton(btn_frame, text="📄", width=28, height=22, fg_color=btn_bg, hover_color=btn_hover, 
-                                     text_color=COLOR_TEXT_MAIN, font=("Segoe UI Emoji", 11), command=self.show_log)
+                                     text_color=COLOR_TEXT_MAIN, font=(FONT_EMOJI, 11), command=self.show_log)
         self.btn_log.pack(side="left", padx=(0, 5))
 
         # 打开文件夹按钮
         self.btn_open = ctk.CTkButton(btn_frame, text="📂", width=28, height=22, fg_color=btn_bg, hover_color=btn_hover, 
-                                      text_color=COLOR_TEXT_MAIN, font=("Segoe UI Emoji", 11), command=self.open_location)
+                                      text_color=COLOR_TEXT_MAIN, font=(FONT_EMOJI, 11), command=self.open_location)
         self.btn_open.pack(side="left")
         
         # 状态文本
-        self.lbl_status = ctk.CTkLabel(self, text="等待处理", font=("Arial", 10), text_color=COLOR_TEXT_HINT, anchor="nw")
+        self.lbl_status = ctk.CTkLabel(self, text="等待处理", font=(FONT_SANS, 10), text_color=COLOR_TEXT_HINT, anchor="nw")
         self.lbl_status.grid(row=1, column=1, sticky="nw", padx=0, pady=(0, 0)) 
         
         # 进度条
@@ -854,7 +1081,6 @@ class TaskCard(ctk.CTkFrame):
             PATH_TO_TOKEN_MAP.pop(self.filepath, None)
             
         # 如果释放了大量内存，立即踢醒垃圾回收器，交还 OS 物理内存
-        import gc
         gc.collect()
 
     def update_index(self, new_index: int) -> None:
@@ -873,30 +1099,23 @@ class TaskCard(ctk.CTkFrame):
         采用非阻塞异步子进程 (Popen) 防止 GUI 线程假死。
         防御性拦截文件丢失或系统调用失败的异常。
         """
-        # 边界防御：如果文件路径为空或文件已被外部程序物理删除，则直接中断，避免抛出系统级错误
-        if not self.filepath or not os.path.exists(self.filepath):
-            print(f"[IO Warning] 目标文件已丢失，无法定位: {self.filepath}")
+        target = self.final_output_path if (self.final_output_path and os.path.exists(self.final_output_path)) else self.filepath
+        if not target or not os.path.exists(target):
+            print(f"[IO Warning] 目标文件已丢失，无法定位: {target}")
             return
             
         try:
-            import platform
-            import subprocess
-            
             sys_plat = platform.system()
-            target_path = os.path.normpath(self.filepath)
+            target_path = os.path.normpath(target)
             
             if sys_plat == "Windows":
-                # Windows: 唤起 Explorer 并通过 /select 参数精准高亮该文件
                 subprocess.Popen(["explorer", "/select,", target_path])
             elif sys_plat == "Darwin":
-                # macOS: 唤起 Finder 并通过 -R 参数揭示 (Reveal) 该文件
                 subprocess.Popen(["open", "-R", target_path])
             else:
-                # Linux (Fallback): 使用 xdg-open 打开该文件所在的父级目录
                 subprocess.Popen(["xdg-open", os.path.dirname(target_path)])
                 
         except Exception as e:
-            # 捕获操作系统拒绝访问、进程树挂载失败等底层异常，保留堆栈信息但不阻断主程序
             print(f"[OS Subprocess Error] 唤起系统文件管理器失败: {e}")
 
     def show_log(self) -> None:
@@ -906,7 +1125,7 @@ class TaskCard(ctk.CTkFrame):
         log_win.geometry("700x500")
         log_win.transient(self.winfo_toplevel())
         
-        txt = ctk.CTkTextbox(log_win, font=("Consolas", 12), wrap="none", fg_color=("#FFFFFF", "#1E1E1E"))
+        txt = ctk.CTkTextbox(log_win, font=(FONT_MONO, 12), wrap="none", fg_color=("#FFFFFF", "#1E1E1E"))
         txt.pack(fill="both", expand=True, padx=10, pady=10)
         
         # 将日志队列合并为文本并插入
@@ -926,14 +1145,14 @@ class HelpWindow(ctk.CTkToplevel):
         self.lift()
         self.focus_force()
         
-        # --- 字体配置 ---
-        self.FONT_H1 = ("Segoe UI", 34, "bold") if platform.system() == "Windows" else ("Arial", 34, "bold")    
-        self.FONT_H2 = ("微软雅黑", 18)              
-        self.FONT_SEC = ("Segoe UI", 22, "bold")     
-        self.FONT_SEC_CN = ("微软雅黑", 16, "bold")  
-        self.FONT_ITEM = ("Segoe UI", 16, "bold")    
-        self.FONT_BODY_EN = ("Segoe UI", 13)         
-        self.FONT_BODY_CN = ("微软雅黑", 13)         
+        # --- 字体配置 (跨平台统一层级) ---
+        self.FONT_H1 = (FONT_SANS, 34, "bold")
+        self.FONT_H2 = (FONT_SANS, 18)
+        self.FONT_SEC = (FONT_SANS, 22, "bold")
+        self.FONT_SEC_CN = (FONT_SANS, 16, "bold")
+        self.FONT_ITEM = (FONT_SANS, 16, "bold")
+        self.FONT_BODY_EN = (FONT_SANS, 13)
+        self.FONT_BODY_CN = (FONT_SANS, 13)
         
         # --- 颜色配置 (Light, Dark) ---
         self.COL_BG = ("#F3F3F3", "#121212")
@@ -989,8 +1208,8 @@ class HelpWindow(ctk.CTkToplevel):
         self.add_sub_header("1. Core Processing / 核心处理")
         self.add_item_block(
             "Hardware Acceleration / GPU ACCEL", "硬件加速",
-            "Utilizes dedicated NVIDIA NVENC circuits for hardware encoding. Significantly improves throughput and reduces power consumption.",
-            "调用 NVIDIA NVENC 专用电路进行硬件编码。显著提升吞吐量，降低能耗。仅在基准测试或排查兼容性问题时关闭。"
+            "Utilizes dedicated NVIDIA NVENC (Windows) or Apple VideoToolbox (macOS) circuits for hardware encoding. Significantly improves throughput and reduces power consumption.",
+            "调用 NVIDIA NVENC (Windows) 或 Apple VideoToolbox (macOS) 专用电路进行硬件编码。显著提升吞吐量，降低能耗。仅在基准测试或排查兼容性问题时关闭。"
         )
         self.add_item_block(
             "Heterogeneous Offloading / HYBRID", "异构分流",
@@ -1121,8 +1340,8 @@ class ModernAlert(ctk.CTkToplevel):
     def __init__(self, master: ctk.CTk, title: str, message: str, type: str = "info") -> None:
         super().__init__(master)
         
-        # Mac 下隐藏顶部的原生 Title 文字更显沉浸，Windows 则照常显示
-        self.title(title if platform.system() == "Windows" else "")
+        # 双平台统一显示窗口标题
+        self.title(title)
         
         # 1. 扩容：尺寸调整为宽扁的黄金比例 (460x240)，彻底解决多行截断问题
         self.geometry("460x240")
@@ -1155,34 +1374,26 @@ class ModernAlert(ctk.CTkToplevel):
         content_frame.pack(fill="both", expand=True, padx=30, pady=(35, 10))
 
         # 左侧：大号图标
-        ctk.CTkLabel(content_frame, text=icon, font=("Arial", 46)).pack(side="left", anchor="nw", padx=(0, 25))
+        ctk.CTkLabel(content_frame, text=icon, font=(FONT_EMOJI, 46)).pack(side="left", anchor="nw", padx=(0, 25))
 
         # 右侧：文本区容器
         text_frame = ctk.CTkFrame(content_frame, fg_color="transparent")
         text_frame.pack(side="left", fill="both", expand=True)
 
         # 内部主标题
-        ctk.CTkLabel(text_frame, text=title, font=("微软雅黑", 16, "bold"), text_color=color, anchor="w").pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(text_frame, text=title, font=(FONT_SANS, 16, "bold"), text_color=color, anchor="w").pack(fill="x", pady=(0, 10))
         
         # [关键修复] 正文文本：强制左对齐 (justify="left")，彻底解决文字视觉未对齐问题
-        ctk.CTkLabel(text_frame, text=message, font=("微软雅黑", 13), text_color=("gray30", "gray80"), justify="left", anchor="w", wraplength=310).pack(fill="x")
+        ctk.CTkLabel(text_frame, text=message, font=(FONT_SANS, 13), text_color=("gray30", "gray80"), justify="left", anchor="w", wraplength=310).pack(fill="x")
 
         # 4. 底部：按钮区 (靠右对齐)
         btn_frame = ctk.CTkFrame(bg_frame, fg_color="transparent")
         btn_frame.pack(fill="x", padx=30, pady=(0, 25))
         
         btn_hover = ("#E74C3C", "#A32B2B") if is_err else ("#36719f", "#36719f")
-        ctk.CTkButton(btn_frame, text="OK", width=90, height=30, corner_radius=6, font=("微软雅黑", 12, "bold"), 
+        ctk.CTkButton(btn_frame, text="OK", width=90, height=30, corner_radius=6, font=(FONT_SANS, 12, "bold"), 
                       fg_color=color, hover_color=btn_hover, command=self.destroy).pack(side="right")
 
-import customtkinter as ctk
-import threading
-import time
-import random
-import platform
-import sys
-# 注意：这里需要确保你已经导入了 check_and_install_dependencies, FFMPEG_PATH, DiskManager, COLOR_ACCENT
-# 如果在主文件中，这些都已经存在。
 
 class SplashScreen(ctk.CTkToplevel):
     """
@@ -1216,14 +1427,14 @@ class SplashScreen(ctk.CTkToplevel):
         self.text_box = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
         self.text_box.place(relx=0.1, rely=0.45, anchor="w")
 
-        title_font = ("Segoe UI Black", 64) if platform.system() == "Windows" else ("Arial Black", 64)
+        title_font = (FONT_TITLE_FAMILY, 64, "bold")
         ctk.CTkLabel(self.text_box, text="CINÉTICO", font=title_font, text_color="#FFFFFF").pack(anchor="w")
         
-        sub_font = ("Segoe UI", 14, "bold")
+        sub_font = (FONT_SANS, 14, "bold")
         ctk.CTkLabel(self.text_box, text="E  N  C  O  D  E  R     P  R  O", font=sub_font, text_color=self.accent_color).pack(anchor="w", padx=(5, 0))
 
         # [右下角] 真实状态监视器
-        self.status_lbl = ctk.CTkLabel(self, text="INITIALIZING...", font=("Consolas", 11), text_color="#888888")
+        self.status_lbl = ctk.CTkLabel(self, text="INITIALIZING...", font=(FONT_MONO, 11), text_color="#888888")
         self.status_lbl.place(relx=0.95, rely=0.92, anchor="se")
 
         # [底部] 真实进度条
@@ -1441,16 +1652,11 @@ class UltraEncoderApp(DnDWindow):
         super().__init__()
         self.withdraw() # [PyArchitect Fix] 启动时立即隐藏，防止闪烁
         
-        self.title("Cinético_Encoder")
+        self.title("Cinético Encoder")
         self.geometry("1300x900")
         self.configure(fg_color=COLOR_BG_MAIN)
-        self.minsize(1200, 850) 
+        self.minsize(1200, 850)
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
-        
-        # 初始化界面颜色
-        self.configure(fg_color=COLOR_BG_MAIN)
-        self.minsize(1200, 850) 
-        self.protocol("WM_DELETE_WINDOW", self.on_closing) 
         
         # 数据结构初始化
         self.file_queue = []       # 任务队列
@@ -1493,10 +1699,13 @@ class UltraEncoderApp(DnDWindow):
         # 延迟执行系统检查，避免阻塞 UI 启动
         self.after(200, self.sys_check)
         
-        # 注册文件拖拽
-        if HAS_DND:
-            self.drop_target_register(DND_FILES)
-            self.dnd_bind('<<Drop>>', self.drop_file)
+        # 注册文件拖拽（仅在 TkDnD 成功加载时启用）
+        if getattr(self, "dnd_enabled", False):
+            try:
+                self.drop_target_register(DND_FILES)
+                self.dnd_bind('<<Drop>>', self.drop_file)
+            except Exception as e:
+                print(f"[DnD Warning] Failed to bind drop target: {e}")
 
         # 启动时在后台静默加载帮助窗口
         self.after(200, self.preload_help_window)
@@ -1640,34 +1849,18 @@ class UltraEncoderApp(DnDWindow):
         os._exit(0)
         
     def kill_all_procs(self) -> None:
-        """
-        终止所有挂起的子进程。
-        [PyArchitect Fix] 摒弃裸 except，精准捕获操作系统层级的进程调度异常。
-        """
-        for p in list(self.active_procs): 
+        """仅终止当前应用追踪的 FFmpeg 子进程，避免误杀系统其他进程。"""
+        for p in list(self.active_procs):
             try:
-                p.terminate()
-                if platform.system() != "Windows":
-                    p.kill() 
-            except OSError:
-                pass # 进程句柄已失效或无权限
-            except subprocess.SubprocessError:
-                pass 
-            
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+            except (OSError, subprocess.SubprocessError):
+                pass
         self.active_procs.clear()
-        
-        try: 
-            if platform.system() == "Windows":
-                subprocess.run(["taskkill", "/F", "/IM", "ffmpeg.exe"], 
-                             creationflags=subprocess.CREATE_NO_WINDOW, 
-                             stderr=subprocess.DEVNULL,
-                             check=False)
-            else:
-                subprocess.run(["pkill", "-9", "-f", "ffmpeg"], 
-                               stderr=subprocess.DEVNULL,
-                               check=False)
-        except OSError:
-            pass
 
     def sys_check(self):
         """启动时系统环境检查"""
@@ -1688,8 +1881,13 @@ class UltraEncoderApp(DnDWindow):
         os.makedirs(cache_dir, exist_ok=True)
         self.temp_dir = cache_dir
 
-        # 更新 UI
-        self.safe_update(self.btn_cache.configure, text=f"缓存池: {path[:3]} (智能托管)")
+        # 更新 UI (Windows 显示盘符，macOS/Linux 显示简洁目录名)
+        if SYS_PLATFORM == "Windows":
+            display_label = os.path.splitdrive(path)[0] or path[:3]
+        else:
+            home = os.path.expanduser("~")
+            display_label = path.replace(home, "~", 1) if path.startswith(home) else os.path.basename(path) or path
+        self.safe_update(self.btn_cache.configure, text=f"缓存池: {display_label} (智能托管)")
 
     def select_cache_folder(self):
         """手动选择缓存目录"""
@@ -1702,7 +1900,7 @@ class UltraEncoderApp(DnDWindow):
         """开始/停止按钮回调"""
         if not self.running:
             if not self.file_queue:
-                lambda: ModernAlert(self, "提示", "请先拖入或导入视频文件！", type="error")
+                ModernAlert(self, "提示", "请先拖入或导入视频文件！", type="error")
                 return
             self.run()
         else:
@@ -1767,8 +1965,8 @@ class UltraEncoderApp(DnDWindow):
         UNIFIED_PAD_X = 20  
         ROW_SPACING = 6     
         
-        # 字体适配
-        FONT_TITLE = ("Segoe UI Black", 36) if platform.system() == "Windows" else ("Impact", 36)
+        # 字体适配 (跨平台统一层级)
+        FONT_TITLE = (FONT_TITLE_FAMILY, 36, "bold")
         
         # 标题区域
         l_head = ctk.CTkFrame(left, fg_color="transparent")
@@ -1786,9 +1984,8 @@ class UltraEncoderApp(DnDWindow):
         self.lbl_main_title.bind("<ButtonRelease-1>", self.on_title_click)
 
         # [问号按钮]
-        # [修改] 问号按钮：修改 command 指向新的逻辑 wrapper
         self.btn_help = ctk.CTkButton(title_box, text="?", width=30, height=30, corner_radius=15, 
-                                      font=("Arial", 16, "bold"),
+                                      font=(FONT_SANS, 16, "bold"),
                                       fg_color="#888888", 
                                       hover_color="#555555",
                                       text_color="#FFFFFF",
@@ -1799,7 +1996,7 @@ class UltraEncoderApp(DnDWindow):
         btn_cache_bg = ("#E0E0E0", "#252525")
         btn_cache_hover = ("#D0D0D0", "#333333")
         self.btn_cache = ctk.CTkButton(left, text="Checking Disk...", fg_color=btn_cache_bg, hover_color=btn_cache_hover, 
-                                     text_color=COLOR_TEXT_HINT, font=("Consolas", 10), height=28, corner_radius=14, 
+                                     text_color=COLOR_TEXT_HINT, font=(FONT_MONO, 10), height=28, corner_radius=14, 
                                      command=self.select_cache_folder) 
         self.btn_cache.pack(fill="x", padx=UNIFIED_PAD_X, pady=(5, 5))
         
@@ -1811,12 +2008,12 @@ class UltraEncoderApp(DnDWindow):
         btn_tools_hover = ("#D0D0D0", "#444444")
         
         ctk.CTkButton(tools, text="IMPORT / 导入", width=190, height=38, corner_radius=19, 
-                     fg_color=btn_tools_bg, hover_color=btn_tools_hover, text_color=COLOR_TEXT_MAIN, font=("微软雅黑", 12, "bold"),
+                     fg_color=btn_tools_bg, hover_color=btn_tools_hover, text_color=COLOR_TEXT_MAIN, font=(FONT_SANS, 12, "bold"),
                      command=self.add_file).pack(side="left", padx=5)
         
         self.btn_clear = ctk.CTkButton(tools, text="RESET / 重置", width=190, height=38, corner_radius=19, 
                      fg_color="transparent", border_width=1, border_color=COLOR_BORDER, 
-                     hover_color=("#F0F0F0", "#331111"), text_color=COLOR_TEXT_SUB, font=("微软雅黑", 12),
+                     hover_color=("#F0F0F0", "#331111"), text_color=COLOR_TEXT_SUB, font=(FONT_SANS, 12),
                      command=self.clear_all)
         self.btn_clear.pack(side="left", padx=5)
         
@@ -1829,7 +2026,7 @@ class UltraEncoderApp(DnDWindow):
         default_gpu = getattr(self, 'has_nvidia_gpu', False)
         self.gpu_var = ctk.BooleanVar(value=default_gpu)
         self.keep_meta_var = ctk.BooleanVar(value=True)
-        self.hybrid_var = ctk.BooleanVar(value=True) 
+        self.hybrid_var = ctk.BooleanVar(value=False)
         self.depth_10bit_var = ctk.BooleanVar(value=False)
         
         # 开关按钮样式配置
@@ -1845,16 +2042,12 @@ class UltraEncoderApp(DnDWindow):
             is_meta = self.keep_meta_var.get()
             self.btn_meta.configure(fg_color=BTN_ON_BG if is_meta else BTN_OFF_BG, text_color=BTN_ON_TEXT if is_meta else BTN_OFF_TEXT)
             
-            # [关键修复] Mac 系统下，强制禁用，不允许被 GPU 开关逻辑复活
-            if platform.system() == "Darwin":
-                self.btn_hybrid.configure(state="disabled", fg_color=("#F0F0F0", "#222222"), text_color=("#AAAAAA", "#555555"))
+            # 双平台一致：GPU 开启时即可切换 HYBRID (CPU 解码 + GPU 编码)
+            is_hybrid = self.hybrid_var.get()
+            if not is_gpu:
+                self.btn_hybrid.configure(state="disabled", fg_color=("#F5F5F5", "#222222"), text_color=("#AAAAAA", "#555555"))
             else:
-                # Windows 下才允许根据 GPU 状态切换
-                is_hybrid = self.hybrid_var.get()
-                if not is_gpu: 
-                    self.btn_hybrid.configure(state="disabled", fg_color=("#F5F5F5", "#222222"), text_color=("#AAAAAA", "#555555"))
-                else: 
-                    self.btn_hybrid.configure(state="normal", fg_color=BTN_ON_BG if is_hybrid else BTN_OFF_BG, text_color=BTN_ON_TEXT if is_hybrid else BTN_OFF_TEXT)
+                self.btn_hybrid.configure(state="normal", fg_color=BTN_ON_BG if is_hybrid else BTN_OFF_BG, text_color=BTN_ON_TEXT if is_hybrid else BTN_OFF_TEXT)
             
             is_10bit = self.depth_10bit_var.get()
             self.btn_10bit.configure(fg_color=BTN_ON_BG if is_10bit else BTN_OFF_BG, text_color=BTN_ON_TEXT if is_10bit else BTN_OFF_TEXT)
@@ -1863,12 +2056,14 @@ class UltraEncoderApp(DnDWindow):
             """GPU 开关逻辑：自动调整 CRF 和异构分流状态"""
             target = not self.gpu_var.get()
             self.gpu_var.set(target)
-            if not target: self.hybrid_var.set(False) 
-            # GPU 模式通常需要较高的量化值来平衡体积
-            if target: self.crf_var.set(min(40, self.crf_var.get() + 5))
-            else: self.crf_var.set(max(16, self.crf_var.get() - 5))
+            if not target:
+                self.hybrid_var.set(False)
+            if target:
+                self.crf_var.set(min(40, self.crf_var.get() + 5))
+            else:
+                self.crf_var.set(max(16, self.crf_var.get() - 5))
             update_btn_visuals()
-            self.lbl_quality_stats.configure(text=self.get_quality_analysis(self.crf_var.get()))
+            self.lbl_quality_stats.configure(text=self.get_quality_analysis(self.crf_var.get(), self.codec_var.get()))
             update_labels()
 
         def on_toggle_10bit():
@@ -1880,15 +2075,17 @@ class UltraEncoderApp(DnDWindow):
             update_btn_visuals()
 
         def update_labels():
-            if self.gpu_var.get(): self.lbl_quality_title.configure(text="QUALITY (CQ) / 固定量化")
-            else: self.lbl_quality_title.configure(text="QUALITY (CRF) / 恒定速率")
+            if self.gpu_var.get():
+                self.lbl_quality_title.configure(text="QUALITY (CQ) / 固定量化")
+            else:
+                self.lbl_quality_title.configure(text="QUALITY (CRF) / 恒定速率")
 
         # 4个功能开关按钮
         f_toggles = ctk.CTkFrame(l_btm, fg_color="transparent")
         f_toggles.pack(fill="x", padx=UNIFIED_PAD_X, pady=(15, 5))
         for i in range(4): f_toggles.grid_columnconfigure(i, weight=1)
         
-        btn_font = ("微软雅黑", 11, "bold")
+        btn_font = (FONT_SANS, 11, "bold")
         self.btn_gpu = ctk.CTkButton(f_toggles, text="GPU ACCEL\n硬件加速", font=btn_font, corner_radius=8, height=48, hover_color=COLOR_ACCENT_HOVER, command=on_toggle_gpu)
         self.btn_gpu.grid(row=0, column=0, padx=(0, 3), sticky="ew")
         
@@ -1897,11 +2094,6 @@ class UltraEncoderApp(DnDWindow):
         
         self.btn_hybrid = ctk.CTkButton(f_toggles, text="HYBRID\n异构分流", font=btn_font, corner_radius=8, height=48, hover_color=COLOR_ACCENT_HOVER, command=lambda: on_toggle_simple(self.hybrid_var))
         self.btn_hybrid.grid(row=0, column=2, padx=3, sticky="ew")
-        
-        # Mac 统一内存架构不需要异构分流
-        if platform.system() == "Darwin":
-            self.hybrid_var.set(False) 
-            self.btn_hybrid.configure(state="disabled")
 
         self.btn_10bit = ctk.CTkButton(f_toggles, text="10-BIT\n高色深", font=btn_font, corner_radius=8, height=48, hover_color=COLOR_ACCENT_HOVER, command=on_toggle_10bit)
         self.btn_10bit.grid(row=0, column=3, padx=(3, 0), sticky="ew")
@@ -1935,26 +2127,25 @@ class UltraEncoderApp(DnDWindow):
         row2.pack(fill="x", pady=ROW_SPACING, padx=UNIFIED_PAD_X)
         self.lbl_quality_title = ctk.CTkLabel(row2, text="QUALITY (CRF) / 恒定速率", font=btn_font, text_color=COLOR_TEXT_MAIN)
         self.lbl_quality_title.pack(anchor="w", pady=(0,3))
+        update_labels()
         
         c_box = ctk.CTkFrame(row2, fg_color="transparent")
         c_box.pack(fill="x")
         
         def on_slider_change(value):
             self.crf_var.set(int(value))
-            # 传入当前的编码器上下文
             self.lbl_quality_stats.configure(text=self.get_quality_analysis(value, self.codec_var.get()))
 
-        # [PyArchitect Fix] 扩容量化参数物理极限，适配 AV1 特性
         self.slider = ctk.CTkSlider(c_box, from_=10, to=51, variable=self.crf_var, 
                                   height=20, progress_color=COLOR_ACCENT,
                                   command=on_slider_change) 
         self.slider.pack(side="left", fill="x", expand=True, padx=(0, 10))
         
         self.lbl_val = ctk.CTkLabel(c_box, textvariable=self.crf_var, width=35, 
-                                    font=("Arial", 12, "bold"), text_color=COLOR_ACCENT)
+                                    font=(FONT_SANS, 12, "bold"), text_color=COLOR_ACCENT)
         self.lbl_val.pack(side="right")
         
-        self.lbl_quality_stats = ctk.CTkLabel(row2, text="", font=("微软雅黑", 11), anchor="w", text_color=COLOR_TEXT_HINT)
+        self.lbl_quality_stats = ctk.CTkLabel(row2, text="", font=(FONT_SANS, 11), anchor="w", text_color=COLOR_TEXT_HINT)
         self.lbl_quality_stats.pack(fill="x", pady=(2, 0))
         self.lbl_quality_stats.configure(text=self.get_quality_analysis(self.crf_var.get(), self.codec_var.get()))
         
@@ -1963,7 +2154,6 @@ class UltraEncoderApp(DnDWindow):
         row1.pack(fill="x", pady=ROW_SPACING, padx=UNIFIED_PAD_X)
         ctk.CTkLabel(row1, text="CODEC / 编码格式", font=btn_font, text_color=COLOR_TEXT_MAIN).pack(anchor="w", pady=(0,3))
         
-        # [PyArchitect Fix] 初始化状态跟踪，并绑定动态映射回调
         self.last_codec = "H.264"
         self.seg_codec = ctk.CTkSegmentedButton(row1, values=["H.264", "H.265", "AV1"], variable=self.codec_var, 
                                                 selected_color=COLOR_ACCENT, corner_radius=8, height=30, 
@@ -1972,8 +2162,8 @@ class UltraEncoderApp(DnDWindow):
         self.seg_codec.pack(fill="x")
         
         # 压制按钮
-        self.btn_action = ctk.CTkButton(l_btm, text="COMPRESS / 压制", height=55, corner_radius=12, 
-                                        font=("微软雅黑", 18, "bold"), fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER, 
+        self.btn_action = ctk.CTkButton(l_btm, text="START ENCODE / 启动编码", height=55, corner_radius=12, 
+                                        font=(FONT_SANS, 18, "bold"), fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER, 
                                         text_color="#FFFFFF", 
                                         command=self.toggle_action)
         self.btn_action.pack(fill="x", padx=UNIFIED_PAD_X, pady=20)
@@ -1981,7 +2171,7 @@ class UltraEncoderApp(DnDWindow):
         # --- 右侧内容区 ---
         self.scroll = ctk.CTkScrollableFrame(left, fg_color="transparent")
         self.lbl_placeholder = ctk.CTkLabel(left, text="📂\n\nDrag & Drop Video Files Here\n拖入视频文件开启任务", 
-                                            font=("微软雅黑", 16, "bold"), text_color=COLOR_TEXT_HINT, justify="center")
+                                            font=(FONT_SANS, 16, "bold"), text_color=COLOR_TEXT_HINT, justify="center")
         self.check_placeholder()
         
         right = ctk.CTkFrame(self, fg_color=COLOR_PANEL_RIGHT, corner_radius=0)
@@ -1989,8 +2179,8 @@ class UltraEncoderApp(DnDWindow):
         
         r_head = ctk.CTkFrame(right, fg_color="transparent")
         r_head.pack(fill="x", padx=30, pady=(25, 10))
-        ctk.CTkLabel(r_head, text="LIVE MONITOR", font=("Microsoft YaHei UI", 20, "bold"), text_color=COLOR_TEXT_HINT).pack(side="left")
-        self.lbl_run_status = ctk.CTkLabel(r_head, text="", font=("微软雅黑", 12, "bold"), text_color=COLOR_ACCENT)
+        ctk.CTkLabel(r_head, text="LIVE MONITOR", font=(FONT_SANS, 20, "bold"), text_color=COLOR_TEXT_HINT).pack(side="left")
+        self.lbl_run_status = ctk.CTkLabel(r_head, text="", font=(FONT_SANS, 12, "bold"), text_color=COLOR_ACCENT)
         self.lbl_run_status.pack(side="left", padx=20, pady=2) 
         
         self.monitor_frame = ctk.CTkFrame(right, fg_color="transparent")
@@ -2395,16 +2585,15 @@ class UltraEncoderApp(DnDWindow):
             if sys_plat == "Windows":
                 try:
                     top.attributes("-transparentcolor", "black")
-                    # [修复] 彻底移除 top.attributes("-topmost", True)
                     canvas_bg = "black"
-                except ctk.tkinter.TclError:
+                except tk.TclError:
                     pass
             elif sys_plat == "Darwin":
                 try:
-                    top.attributes("-transparent", True)  
+                    top.attributes("-transparent", True)
                     top.config(bg='systemTransparent')
                     canvas_bg = 'systemTransparent'
-                except ctk.tkinter.TclError:
+                except tk.TclError:
                     top.attributes("-alpha", 0.8)
                     canvas_bg = "black"
             else:
@@ -2594,8 +2783,7 @@ class UltraEncoderApp(DnDWindow):
         slot_idx = -1
         ch_ui = None
         proc = None
-        working_output_file = None 
-        temp_audio_wav = os.path.join(self.temp_dir, f"TEMP_AUDIO_{uuid.uuid4().hex}.wav")
+        working_output_file = None
         input_size = 0
         duration = 1.0
         
@@ -2658,37 +2846,37 @@ class UltraEncoderApp(DnDWindow):
                 # 捕获具体的子进程异常，避免裸 except 掩盖其他核心系统级错误
                 print(f"[FFprobe 预检异常] 无法探测视频信息: {e}")
 
-            # 1. 提取音频
-            self.safe_update(ch_ui.activate, fname, "Demuxing Audio Stream / 解复用音频流", task_token)
-            self.safe_update(card.set_status, "Demuxing Audio / 音频解复用", COLOR_READING, STATE_ENCODING)
+            # 1. 快速探测音频流 (取代整段解复用 WAV，节省磁盘与耗时)
+            self.safe_update(ch_ui.activate, fname, "Probing Audio Stream / 探测音频流", task_token)
+            self.safe_update(card.set_status, "Probing Audio / 探测音频流", COLOR_READING, STATE_ENCODING)
             has_audio = False
-            
-            extract_cmd = [FFMPEG_PATH, "-y", "-i", task_file, "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", "-f", "wav", temp_audio_wav]
-            audio_proc = subprocess.run(extract_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **get_subprocess_args())
-            
-            if audio_proc.returncode == 0 and os.path.exists(temp_audio_wav) and os.path.getsize(temp_audio_wav) > 1024: 
-                has_audio = True
+            try:
+                audio_probe_cmd = [
+                    FFPROBE_PATH, "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=codec_type", "-of", "csv=p=0", task_file,
+                ]
+                audio_out = subprocess.check_output(
+                    audio_probe_cmd, stderr=subprocess.DEVNULL, timeout=5.0, **get_subprocess_args()
+                ).decode().strip().lower()
+                has_audio = ("audio" in audio_out)
+            except (subprocess.SubprocessError, OSError):
+                has_audio = False
 
             self.safe_update(card.set_status, "Encoding in Progress / 编码进行中", COLOR_ACCENT, STATE_ENCODING)
-            
-            # 2. 构建编码命令 (逻辑保持不变，为节省篇幅省略中间构建 cmd 的代码，请保留原有的构建逻辑)
-            # ... [此处保留原代码中构建 cmd 列表的逻辑] ...
-            # 为了确保完整性，这里假设你保留了 cmd = [FFMPEG_PATH, ...] 的构建代码
-            
-            # --- 以下是 cmd 构建逻辑的简化占位，请务必保留原有逻辑 ---
+
+            # 2. 跨平台统一构建编码命令
             codec_sel = self.codec_var.get()
             using_gpu = self.gpu_var.get()
-            allow_hw_decode_input = using_gpu
-            if force_cpu_decode and platform.system() == "Windows": allow_hw_decode_input = False
-            final_hw_encode = using_gpu
-            
-            # --- 构建物理与虚拟输入源 ---
+            hybrid_mode = self.hybrid_var.get()
+            use_10bit = self.depth_10bit_var.get()
+            target_crf = self.crf_var.get()
+            keep_meta = self.keep_meta_var.get()
+
             input_video_source = task_file
             is_network_stream = False
-
             if not using_gpu and card.source_mode == "RAM":
                 token = PATH_TO_TOKEN_MAP.get(task_file)
-                if token: 
+                if token:
                     input_video_source = f"http://127.0.0.1:{self.global_port}/{token}"
                     is_network_stream = True
             elif card.source_mode == "SSD_CACHE" and card.ssd_cache_path:
@@ -2699,95 +2887,29 @@ class UltraEncoderApp(DnDWindow):
             final_output_path = os.path.join(output_dir, f"{f_name_no_ext}_Compressed_{time.strftime('%Y%m%d')}.mp4")
             working_output_file = os.path.join(self.temp_dir, f"TEMP_ENC_{uuid.uuid4().hex}.mp4")
 
-            cmd = [FFMPEG_PATH, "-y"]
-            
-            if allow_hw_decode_input:
-                if platform.system() == "Darwin": 
-                    cmd.extend(["-hwaccel", "videotoolbox"])
-                else: 
-                    # [PyArchitect Fix] 限制硬件解码器的 CPU 喂送线程数。
-                    # 防止由于高核心 CPU 在处理高帧率视频时，向 NVDEC 申请超过 32 个 Decode Surfaces 而导致显存池溢出崩溃。
-                    cmd.extend(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-threads", "4"])
-                
-            # 为 HTTP 内存流增加充足的探测缓冲，防止由于丢包或握手延迟引发的提前 EOF
-            if is_network_stream: 
-                cmd.extend(["-probesize", "100M", "-analyzeduration", "100M"])
-                
-            # 添加主输入 (通常是高带宽的内存 HTTP 流 或 高速 SSD 缓存)
-            cmd.extend(["-i", input_video_source])
+            cmd, final_hw_encode, allow_hw_decode_input = build_ffmpeg_command(
+                ffmpeg_path=FFMPEG_PATH,
+                input_video_source=input_video_source,
+                task_file=task_file,
+                output_file=working_output_file,
+                codec_sel=codec_sel,
+                using_gpu=using_gpu,
+                hybrid_mode=hybrid_mode,
+                use_10bit=use_10bit,
+                target_crf=target_crf,
+                has_audio=has_audio,
+                keep_meta=keep_meta,
+                is_network_stream=is_network_stream,
+                force_cpu_decode=force_cpu_decode,
+            )
 
-            # [PyArchitect Fix] 异构双输入分离架构 (Dual-Input Stream Separation)
-            if has_audio and is_network_stream:
-                # 核心策略：当主视频流为不支持随机访问的 HTTP 内存流时，强行在同一流中解复用音视频会导致 FFmpeg 缓冲死锁
-                # 解决方案：将原物理文件作为 Input 1 单独引入，利用极低的硬盘 I/O 专职提取音频
-                cmd.extend(["-i", task_file])
-                cmd.extend(["-map", "0:v:0"])  # 从内存流读取画面
-                cmd.extend(["-map", "1:a:0"])  # 从物理硬盘读取声音
-            else:
-                # 若为纯本地文件直读 (DIRECT) 或 SSD 缓存，文件系统本身支持高速随机访问 (Seek)，直接正常映射双轨
-                cmd.extend(["-map", "0:v:0"])
-                if has_audio: 
-                    cmd.extend(["-map", "0:a:0"])
-            
-            # 编码器选择部分 (保留原逻辑)
-            if final_hw_encode:
-                if platform.system() == "Darwin":
-                    if "H.264" in codec_sel: v_codec = "h264_videotoolbox"
-                    elif "H.265" in codec_sel: v_codec = "hevc_videotoolbox"
-                    else: v_codec = "libsvtav1"; final_hw_encode = False
-                else:
-                    if "H.264" in codec_sel: v_codec = "h264_nvenc"
-                    elif "H.265" in codec_sel: v_codec = "hevc_nvenc"
-                    else: v_codec = "av1_nvenc"
-                cmd.extend(["-c:v", v_codec])
-            else:
-                cmd.extend(["-c:v", "libx264"])
-
-            # 码率控制与像素格式
-            use_10bit = self.depth_10bit_var.get()
-            if final_hw_encode and "H.264" in codec_sel and use_10bit: use_10bit = False 
-
-            # [PyArchitect Fix] 贯彻 WYSIWYG 原则，直接透传前端已处理好的物理映射值
-            target_crf = self.crf_var.get()
-
-            if final_hw_encode:
-                if platform.system() == "Darwin":
-                    # Mac VideoToolbox 质量映射
-                    mac_quality = int(100 - (target_crf * 2.2))
-                    if mac_quality < 20: mac_quality = 20
-                    cmd.extend(["-q:v", str(mac_quality)])
-                    if use_10bit: cmd.extend(["-pix_fmt", "p010le"])
-                    else: cmd.extend(["-pix_fmt", "yuv420p"])
-                else:
-                    # Windows NVENC 质量映射
-                    if use_10bit:
-                         if allow_hw_decode_input: cmd.extend(["-vf", "scale_cuda=format=p010le"])
-                         else: cmd.extend(["-pix_fmt", "p010le"])
-                    else:
-                         if allow_hw_decode_input: cmd.extend(["-vf", "scale_cuda=format=yuv420p"])
-                         else: cmd.extend(["-pix_fmt", "yuv420p"])
-                    cmd.extend(["-rc", "vbr", "-cq", str(target_crf), "-b:v", "0"])
-                    if "AV1" not in codec_sel: cmd.extend(["-preset", "p4"])
-            else:
-                # CPU 软解质量映射
-                if use_10bit: cmd.extend(["-pix_fmt", "yuv420p10le"])
-                else: cmd.extend(["-pix_fmt", "yuv420p"])
-                cmd.extend(["-crf", str(target_crf), "-preset", "medium"])
-
-            if has_audio: cmd.extend(["-c:a", "aac", "-b:a", "320k"])
-            if self.keep_meta_var.get(): cmd.extend(["-map_metadata", "0"])
-            cmd.extend(["-progress", "pipe:1", "-nostats", working_output_file])
-            # --- cmd 构建结束 ---
-
-            # 3. 启动 FFmpeg 子进程 (应用企业级安全加固，防止 OS 管道死锁)
-            kwargs = get_subprocess_args()
-            if platform.system() == "Windows":
-                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, encoding="utf-8", errors="replace", bufsize=1,
-                                       startupinfo=kwargs['startupinfo'], creationflags=kwargs['creationflags'])
-            else:
-                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, encoding="utf-8", errors="replace", bufsize=1)
+            # 3. 启动 FFmpeg 子进程（按 PRIORITY 设置跨平台优先级）
+            prio_kwargs = get_priority_subprocess_kwargs(self.priority_var.get())
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+                **prio_kwargs,
+            )
             self.active_procs.append(proc)
             
             decode_mode = "GPU" if allow_hw_decode_input else "CPU"
@@ -2872,47 +2994,54 @@ class UltraEncoderApp(DnDWindow):
             # 立即释放通道
             self.safe_update(ch_ui.reset)
             
-            if proc in self.active_procs: self.active_procs.remove(proc)
-            if os.path.exists(temp_audio_wav):
-                try: os.remove(temp_audio_wav)
-                except: pass
-            
+            if proc in self.active_procs:
+                self.active_procs.remove(proc)
+
             if self.stop_flag:
                 self.safe_update(card.set_status, "Process Terminated / 进程已终止", COLOR_PAUSED, STATE_PENDING)
             elif proc.returncode == 0:
-                # 成功分支
                 self.safe_update(card.set_status, "Relocating Output / 迁移输出文件", COLOR_MOVING, STATE_DONE)
-                
+
                 if self.test_mode:
-                     # (测试模式代码简略)
-                     new_s = os.path.getsize(working_output_file)
-                     self.test_stats["orig"] += input_size
-                     self.test_stats["new"] += new_s
-                     try: os.remove(working_output_file)
-                     except: pass
-                     self.safe_update(card.set_status, "Benchmark Complete / 基准测试完成", COLOR_SUCCESS, STATE_DONE)
-                     self.safe_update(card.set_progress, 1.0, COLOR_SUCCESS)
+                    new_s = os.path.getsize(working_output_file)
+                    self.test_stats["orig"] += input_size
+                    self.test_stats["new"] += new_s
+                    try:
+                        os.remove(working_output_file)
+                    except OSError:
+                        pass
+                    self.safe_update(card.set_status, "Benchmark Complete / 基准测试完成", COLOR_SUCCESS, STATE_DONE)
+                    self.safe_update(card.set_progress, 1.0, COLOR_SUCCESS)
                 else:
-                    if os.path.exists(working_output_file): 
+                    if os.path.exists(working_output_file):
                         shutil.move(working_output_file, final_output_path)
-                    if self.keep_meta_var.get() and os.path.exists(final_output_path): 
-                        try: shutil.copystat(task_file, final_output_path)
-                        except: pass
-                    
-                    final_size_mb = 0
+                        card.final_output_path = final_output_path
+                    if self.keep_meta_var.get() and os.path.exists(final_output_path):
+                        try:
+                            shutil.copystat(task_file, final_output_path)
+                        except OSError:
+                            pass
+
                     ratio_str = ""
                     try:
-                        final_size_mb = os.path.getsize(final_output_path)
-                        saved_percent = (1.0 - (final_size_mb / input_size)) * 100
-                        ratio_str = f"(-{saved_percent:.1f}%)" if saved_percent >= 0 else f"(+{abs(saved_percent):.1f}%)"
-                    except: pass
-                    
-                    # [关键] 最终状态更新，覆盖之前的 "Finalizing"
+                        final_size_bytes = os.path.getsize(final_output_path)
+                        if input_size > 0:
+                            saved_percent = (1.0 - (final_size_bytes / input_size)) * 100
+                            ratio_str = f"(-{saved_percent:.1f}%)" if saved_percent >= 0 else f"(+{abs(saved_percent):.1f}%)"
+                    except OSError:
+                        pass
+
                     self.safe_update(card.set_status, f"Task Resolved / 任务已终结 {ratio_str}", COLOR_SUCCESS, STATE_DONE)
                     self.safe_update(card.set_progress, 1.0, COLOR_SUCCESS)
+
+                with self.queue_lock:
+                    self.finished_tasks_count += 1
+                self.safe_update(self.update_run_status)
             else:
-                err_summary = "\n".join(list(log_buffer))
                 self.safe_update(card.set_status, "Encoding Exception / 编码异常", COLOR_ERROR, STATE_ERROR)
+                with self.queue_lock:
+                    self.finished_tasks_count += 1
+                self.safe_update(self.update_run_status)
                 
         except Exception as e:
             print(f"System Error: {e}")
@@ -2947,12 +3076,20 @@ if __name__ == "__main__":
     except Exception:
         pass
 
-    # --- [PyArchitect Fix] 单实例锁 ---
-    instance_lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # --- 跨平台单实例锁 (Lockfile，避免固定端口冲突导致静默退出) ---
+    import tempfile
+    _lock_path = os.path.join(tempfile.gettempdir(), "cinetico_encoder.lock")
+    _lock_fp = None
     try:
-        instance_lock.bind(('127.0.0.1', 53333))
-    except socket.error:
-        # 如果锁失败，说明已经有一个实例在运行，直接静默退出
+        _lock_fp = open(_lock_path, "a+")
+        if SYS_PLATFORM == "Windows":
+            import msvcrt
+            msvcrt.locking(_lock_fp.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(_lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("[Cinético Encoder] Another instance is already running. Exiting.")
         sys.exit(0)
 
     # --- [PyArchitect Optimization] 预初始化主程序 ---
