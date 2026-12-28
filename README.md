@@ -3,7 +3,7 @@
 <div align="left">
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue?style=flat-square&logo=python)
-![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square&logo=windows)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-0078D6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 ![AI](https://img.shields.io/badge/Co--Pilot-Gemini-8E75B2?style=flat-square)
 ![Downloads](https://img.shields.io/github/downloads/shaiyueliang9klh/Cinetico_Encoder/total?style=flat-square&color=orange)
@@ -80,30 +80,49 @@ Real-time monitoring of GPU memory usage. If VRAM usage approaches the safety th
 
 ### Prerequisites / 环境要求
 
-* **System**: Windows 10 / 11 (64-bit)
+* **System**: Windows 10 / 11 (64-bit) or **macOS** (Apple Silicon / Intel, VideoToolbox supported)
 * **Runtime**: [Python 3.10](https://www.python.org/downloads/) or newer.
-* **Core**: [FFmpeg](https://ffmpeg.org/download.html) (Must be added to the system `PATH`).
-* *Note: The script will check for FFmpeg upon startup.*
-* *注：脚本启动时会自动检查 FFmpeg。*
+* **Core**: [FFmpeg](https://ffmpeg.org/download.html) (auto-detected from `bin/` or system `PATH`).
+* **macOS Enhancements / macOS 专项增强**:
+  * Automatic `caffeinate` sleep prevention during batch encoding (auto-cleaned on exit).
+  * Real available memory detection via `psutil` (with native `vm_stat` fallback) to enable RAM caching on unified-memory Macs.
+  * Native `VideoToolbox` hardware encoding (`h264_videotoolbox` / `hevc_videotoolbox`).
 
 
 
 ### Running the Tool / 运行工具
 
-1. **Clone or Download**
-下载源码或克隆仓库：
+1. **Clone or Download / 下载源码或克隆仓库**：
 ```bash
 git clone https://github.com/shaiyueliang9klh/Cinetico_Encoder.git
 cd Cinetico_Encoder
+```
 
+2. **Install Dependencies / 安装依赖**：
+```bash
+pip3 install -r requirements.txt
+```
+
+3. **Run / 启动程序**：
+```bash
+# Cross-platform / 通用启动
+python3 Cinetico_Encoder.py
+
+# macOS One-Click Launcher (auto creates .venv & installs deps) / macOS 一键启动
+./Launch_macOS.command
+```
+
+4. **Run Automated Tests / 运行自动化测试**：
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 
-2. Ensure you have a [**Python 3.10+** environment](https://www.python.org/downloads/).
-   确保已[安装 **Python 3.10+** 环境](https://www.python.org/downloads/)。
+---
 
-3. Run the script or just double click to run / 运行脚本或直接双击运行
+## 🔗 Related Project / 同系列项目
 
+* [**Cinético Optics**](https://github.com/shaiyueliang9klh/Cinetico_Optics) — Native macOS SwiftUI lossless photo & color mastering engine (JPEG XL, MozJPEG, Oxipng, AVIF & Apple ImageIO).
 
 ---
 
