@@ -98,6 +98,24 @@ class TestCineticoEncoder(unittest.TestCase):
         self.assertIn("scale_cuda=format=p010le", cmd_win_gpu)
         self.assertIn("hvc1", cmd_win_gpu)
 
+        # force_cpu_decode disables HW decode on macOS while keeping VideoToolbox encode
+        cmd_force_cpu, hw_enc_fc, hw_dec_fc = ce.build_ffmpeg_command(
+            "ffmpeg", "in.mov", "in.mov", "out.mp4",
+            codec_sel="H.265", using_gpu=True, hybrid_mode=False,
+            use_10bit=False, target_crf=28, has_audio=False,
+            force_cpu_decode=True,
+            target_platform="Darwin",
+        )
+        self.assertTrue(hw_enc_fc)
+        self.assertFalse(hw_dec_fc)
+        self.assertNotIn("-hwaccel", cmd_force_cpu)
+        self.assertIn("hevc_videotoolbox", cmd_force_cpu)
+
+    def test_haptic_engine_safe(self):
+        ce.MacHapticEngine.trigger_step(25, is_boundary=False)
+        ce.MacHapticEngine.trigger_step(10, is_boundary=True)
+        ce.MacHapticEngine.trigger_impact()
+
     @unittest.skipUnless(platform.system() == "Darwin", "macOS VideoToolbox end-to-end tests")
     def test_end_to_end_encoding_macos(self):
         ffmpeg_path, ffprobe_path = ce.resolve_media_binaries()

@@ -169,8 +169,7 @@ struct SidebarControlView: View {
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(CineticoTheme.textMain)
                     HStack(spacing: 10) {
-                        Slider(value: $vm.quality, in: 10...51, step: 1)
-                            .tint(CineticoTheme.accent)
+                        CineticoHapticSlider(value: $vm.quality, range: 10...51, step: 1)
                         Text("\(Int(vm.quality.rounded()))")
                             .font(.system(size: 12, weight: .bold))
                             .monospacedDigit()
@@ -225,7 +224,10 @@ struct SidebarControlView: View {
     }
 
     private func toggleButton(title: String, isOn: Bool, isDisabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            EncoderHapticEngine.shared.triggerImpact()
+            action()
+        } label: {
             Text(title)
                 .font(.system(size: 11, weight: .bold))
                 .multilineTextAlignment(.center)
@@ -254,6 +256,7 @@ struct SidebarControlView: View {
             ForEach(items, id: \.self) { item in
                 let active = (item == selected)
                 Button {
+                    EncoderHapticEngine.shared.triggerImpact()
                     onSelect(item)
                 } label: {
                     Text(label(item))

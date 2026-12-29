@@ -95,8 +95,8 @@ Real-time monitoring of GPU memory usage. If VRAM usage approaches the safety th
 
 #### Option A: macOS Native SwiftUI Edition / macOS 原生 SwiftUI 版（推荐，性能更强）
 
-1. Go to [**Releases**](https://github.com/shaiyueliang9klh/Cinetico_Encoder/releases) and download `CineticoEncoder-v0.10.0-beta.6-macOS-arm64.zip` (or open `macOS_SwiftUI/CineticoEncoder.xcodeproj` in Xcode to build from source).  
-   前往 [**Releases**](https://github.com/shaiyueliang9klh/Cinetico_Encoder/releases) 下载 `CineticoEncoder-v0.10.0-beta.6-macOS-arm64.zip`，解压后拖入「应用程序（Applications）」（如已安装 Xcode，也可直接打开 `macOS_SwiftUI/CineticoEncoder.xcodeproj` 自行编译）。
+1. Go to [**Releases**](https://github.com/shaiyueliang9klh/Cinetico_Encoder/releases) and download `CineticoEncoder-v0.10.0-beta.7-macOS-arm64.zip` (or open `macOS_SwiftUI/CineticoEncoder.xcodeproj` in Xcode to build from source).  
+   前往 [**Releases**](https://github.com/shaiyueliang9klh/Cinetico_Encoder/releases) 下载 `CineticoEncoder-v0.10.0-beta.7-macOS-arm64.zip`，解压后拖入「应用程序（Applications）」（如已安装 Xcode，也可直接打开 `macOS_SwiftUI/CineticoEncoder.xcodeproj` 自行编译）。
 2. Ensure FFmpeg is installed: `brew install ffmpeg`  
    确保已安装 FFmpeg：`brew install ffmpeg`
 3. If macOS Gatekeeper blocks the first launch (unnotarized Beta build), run once in Terminal:  

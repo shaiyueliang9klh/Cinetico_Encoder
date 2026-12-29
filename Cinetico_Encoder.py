@@ -389,6 +389,70 @@ except ImportError:
 
 _mac_caffeinate_proc = None
 
+
+class MacHapticEngine:
+    """macOS 触控板 Taptic Engine 震动反馈控制器（带防抖；非 macOS 自动静默降级）。"""
+    _initialized = False
+    _performer = None
+    _sel_perform = None
+    _perform_fn = None
+    _last_step = None
+    _last_time = 0.0
+
+    @classmethod
+    def _ensure_init(cls) -> bool:
+        if cls._initialized:
+            return cls._perform_fn is not None
+        cls._initialized = True
+        if SYS_PLATFORM != "Darwin":
+            return False
+        try:
+            ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+            objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+            objc.objc_getClass.restype = ctypes.c_void_p
+            objc.sel_registerName.restype = ctypes.c_void_p
+            objc.objc_msgSend.restype = ctypes.c_void_p
+            objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            cls_ptr = objc.objc_getClass(b"NSHapticFeedbackManager")
+            sel_def = objc.sel_registerName(b"defaultPerformer")
+            if not cls_ptr:
+                return False
+            perf = objc.objc_msgSend(cls_ptr, sel_def)
+            if not perf:
+                return False
+            cls._performer = perf
+            cls._sel_perform = objc.sel_registerName(b"performFeedbackPattern:performanceTime:")
+            fn_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong)
+            cls._perform_fn = fn_type(ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value)
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def trigger_step(cls, current_step: int, is_boundary: bool = False) -> None:
+        if not cls._ensure_init():
+            return
+        now = time.monotonic()
+        if current_step == cls._last_step or (now - cls._last_time) <= 0.016:
+            return
+        cls._last_step = current_step
+        cls._last_time = now
+        try:
+            pattern = 2 if is_boundary else 1  # levelChange=2, alignment=1
+            cls._perform_fn(cls._performer, cls._sel_perform, pattern, 0)
+        except Exception:
+            pass
+
+    @classmethod
+    def trigger_impact(cls) -> None:
+        if not cls._ensure_init():
+            return
+        try:
+            cls._perform_fn(cls._performer, cls._sel_perform, 0, 1)  # generic=0, now=1
+        except Exception:
+            pass
+
+
 def _cleanup_caffeinate():
     global _mac_caffeinate_proc
     if _mac_caffeinate_proc is not None and _mac_caffeinate_proc.poll() is None:
@@ -462,9 +526,7 @@ def build_ffmpeg_command(
     final_hw_encode = using_gpu
     allow_hw_decode_input = using_gpu
 
-    if hybrid_mode:
-        allow_hw_decode_input = False
-    if force_cpu_decode and sys_name == "Windows":
+    if hybrid_mode or force_cpu_decode:
         allow_hw_decode_input = False
 
     # 编码器选择（Mac 无硬件 AV1 时自动回退 CPU libsvtav1）
@@ -2054,6 +2116,7 @@ class UltraEncoderApp(DnDWindow):
 
         def on_toggle_gpu():
             """GPU 开关逻辑：自动调整 CRF 和异构分流状态"""
+            MacHapticEngine.trigger_impact()
             target = not self.gpu_var.get()
             self.gpu_var.set(target)
             if not target:
@@ -2067,10 +2130,12 @@ class UltraEncoderApp(DnDWindow):
             update_labels()
 
         def on_toggle_10bit():
+            MacHapticEngine.trigger_impact()
             self.depth_10bit_var.set(not self.depth_10bit_var.get())
             update_btn_visuals()
 
         def on_toggle_simple(var):
+            MacHapticEngine.trigger_impact()
             var.set(not var.get())
             update_btn_visuals()
 
@@ -2133,8 +2198,10 @@ class UltraEncoderApp(DnDWindow):
         c_box.pack(fill="x")
         
         def on_slider_change(value):
-            self.crf_var.set(int(value))
-            self.lbl_quality_stats.configure(text=self.get_quality_analysis(value, self.codec_var.get()))
+            int_val = int(round(value))
+            MacHapticEngine.trigger_step(int_val, is_boundary=(int_val in (10, 51)))
+            self.crf_var.set(int_val)
+            self.lbl_quality_stats.configure(text=self.get_quality_analysis(int_val, self.codec_var.get()))
 
         self.slider = ctk.CTkSlider(c_box, from_=10, to=51, variable=self.crf_var, 
                                   height=20, progress_color=COLOR_ACCENT,
@@ -2835,11 +2902,19 @@ class UltraEncoderApp(DnDWindow):
                 
                 # 获取流信息，预期输出格式如 "h264,yuv420p10le"
                 probe_info: str = subprocess.check_output(probe_cmd, **get_subprocess_args()).decode().strip().lower()
-                
-                # 触发软解回退 (CPU Decode) 的边界条件：
-                # 1. 包含 422 或 444 色度采样的视频
-                # 2. 编码格式为 h264 且位深为 10-bit 的视频 (如 High 10 Profile)
-                if "422" in probe_info or "444" in probe_info or ("h264" in probe_info and "10" in probe_info): 
+                parts = [p.strip() for p in probe_info.split(",") if p.strip()]
+                codec_name = parts[0] if len(parts) >= 1 else ""
+                pix_fmt = parts[1] if len(parts) >= 2 else ""
+                hw_decodable = ("h264", "hevc", "prores", "vp9", "av1")
+                if (
+                    "422" in pix_fmt
+                    or "444" in pix_fmt
+                    or "rgb" in pix_fmt
+                    or "bgr" in pix_fmt
+                    or "gbr" in pix_fmt
+                    or ("h264" in codec_name and "10" in pix_fmt)
+                    or (codec_name and codec_name not in hw_decodable)
+                ):
                     force_cpu_decode = True
                     
             except subprocess.SubprocessError as e:

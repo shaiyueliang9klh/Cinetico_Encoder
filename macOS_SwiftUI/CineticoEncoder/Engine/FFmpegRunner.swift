@@ -162,6 +162,7 @@ nonisolated enum FFmpegRunner {
                 duration = dur
             }
 
+            let hwDecodableCodecs: Set<String> = ["h264", "hevc", "prores", "vp9", "av1"]
             var hasAudio = false
             var isRiskyDecode = false
             if let streams = json["streams"] as? [[String: Any]] {
@@ -172,7 +173,13 @@ nonisolated enum FFmpegRunner {
                     } else if codecType == "video" {
                         let codecName = (stream["codec_name"] as? String ?? "").lowercased()
                         let pixFmt = (stream["pix_fmt"] as? String ?? "").lowercased()
-                        if pixFmt.contains("422") || pixFmt.contains("444") || (codecName.contains("h264") && pixFmt.contains("10")) {
+                        if pixFmt.contains("422")
+                            || pixFmt.contains("444")
+                            || pixFmt.contains("rgb")
+                            || pixFmt.contains("bgr")
+                            || pixFmt.contains("gbr")
+                            || (codecName.contains("h264") && pixFmt.contains("10"))
+                            || !hwDecodableCodecs.contains(codecName) {
                             isRiskyDecode = true
                         }
                     }
@@ -194,11 +201,12 @@ nonisolated enum FFmpegRunner {
         use10Bit: Bool,
         targetCRF: Int,
         hasAudio: Bool,
-        keepMetadata: Bool
+        keepMetadata: Bool,
+        forceCPUDecode: Bool = false
     ) -> EncodeCommandSpec {
         var finalHWEncode = usingGPU
         var allowHWDecode = usingGPU
-        if hybridMode {
+        if hybridMode || forceCPUDecode {
             allowHWDecode = false
         }
 

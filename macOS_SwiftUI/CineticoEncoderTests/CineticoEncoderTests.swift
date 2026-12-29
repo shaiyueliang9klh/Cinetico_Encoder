@@ -84,6 +84,23 @@ struct CineticoEncoderTests {
         } else {
             Issue.record("Expected -preset flag for libsvtav1")
         }
+
+        let forceCPU = FFmpegRunner.buildFFmpegArguments(
+            inputPath: "in.mov",
+            outputPath: "out.mp4",
+            codec: .h265,
+            usingGPU: true,
+            hybridMode: false,
+            use10Bit: false,
+            targetCRF: 28,
+            hasAudio: false,
+            keepMetadata: true,
+            forceCPUDecode: true
+        )
+        #expect(forceCPU.finalHWEncode == true)
+        #expect(forceCPU.allowHWDecode == false)
+        #expect(!forceCPU.arguments.contains("-hwaccel"))
+        #expect(forceCPU.arguments.contains("hevc_videotoolbox"))
     }
 
     @Test func endToEndEncodeVideoToolboxAndCPU() throws {

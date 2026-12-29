@@ -501,7 +501,8 @@ final class EncoderViewModel: ObservableObject {
             use10Bit: use10Bit,
             targetCRF: targetCRF,
             hasAudio: probe.hasAudio,
-            keepMetadata: keepMetadata
+            keepMetadata: keepMetadata,
+            forceCPUDecode: probe.is422OrH26410Bit
         )
 
         let decodeLabel = spec.allowHWDecode ? "GPU" : (probe.is422OrH26410Bit ? "CPU(4:2:2)" : "CPU")
