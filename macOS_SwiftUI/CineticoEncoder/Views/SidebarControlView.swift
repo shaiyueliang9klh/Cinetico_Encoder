@@ -225,7 +225,6 @@ struct SidebarControlView: View {
 
     private func toggleButton(title: String, isOn: Bool, isDisabled: Bool, action: @escaping () -> Void) -> some View {
         Button {
-            EncoderHapticEngine.shared.triggerImpact()
             action()
         } label: {
             Text(title)
@@ -256,7 +255,6 @@ struct SidebarControlView: View {
             ForEach(items, id: \.self) { item in
                 let active = (item == selected)
                 Button {
-                    EncoderHapticEngine.shared.triggerImpact()
                     onSelect(item)
                 } label: {
                     Text(label(item))

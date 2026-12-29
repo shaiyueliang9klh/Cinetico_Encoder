@@ -2116,7 +2116,6 @@ class UltraEncoderApp(DnDWindow):
 
         def on_toggle_gpu():
             """GPU 开关逻辑：自动调整 CRF 和异构分流状态"""
-            MacHapticEngine.trigger_impact()
             target = not self.gpu_var.get()
             self.gpu_var.set(target)
             if not target:
@@ -2130,12 +2129,10 @@ class UltraEncoderApp(DnDWindow):
             update_labels()
 
         def on_toggle_10bit():
-            MacHapticEngine.trigger_impact()
             self.depth_10bit_var.set(not self.depth_10bit_var.get())
             update_btn_visuals()
 
         def on_toggle_simple(var):
-            MacHapticEngine.trigger_impact()
             var.set(not var.get())
             update_btn_visuals()
 
