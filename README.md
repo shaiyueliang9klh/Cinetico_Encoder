@@ -3,6 +3,7 @@
 <div align="left">
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue?style=flat-square&logo=python)
+![SwiftUI](https://img.shields.io/badge/macOS%20Native-SwiftUI-0A84FF?style=flat-square&logo=swift&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-0078D6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 ![AI](https://img.shields.io/badge/Co--Pilot-Gemini-8E75B2?style=flat-square)
@@ -90,7 +91,21 @@ Real-time monitoring of GPU memory usage. If VRAM usage approaches the safety th
 
 
 
-### Running the Tool / 运行工具
+### Running the Tool / 运行与安装
+
+#### Option A: macOS Native SwiftUI Edition / macOS 原生 SwiftUI 版（推荐，性能更强）
+
+1. Go to [**Releases**](https://github.com/shaiyueliang9klh/Cinetico_Encoder/releases) and download `CineticoEncoder-v0.10.0-beta.6-macOS-arm64.zip` (or open `macOS_SwiftUI/CineticoEncoder.xcodeproj` in Xcode to build from source).  
+   前往 [**Releases**](https://github.com/shaiyueliang9klh/Cinetico_Encoder/releases) 下载 `CineticoEncoder-v0.10.0-beta.6-macOS-arm64.zip`，解压后拖入「应用程序（Applications）」（如已安装 Xcode，也可直接打开 `macOS_SwiftUI/CineticoEncoder.xcodeproj` 自行编译）。
+2. Ensure FFmpeg is installed: `brew install ffmpeg`  
+   确保已安装 FFmpeg：`brew install ffmpeg`
+3. If macOS Gatekeeper blocks the first launch (unnotarized Beta build), run once in Terminal:  
+   首次打开若提示「已损坏」或「无法验证开发者」，在终端执行一次解除隔离命令即可：
+   ```bash
+   xattr -cr /Applications/CineticoEncoder.app
+   ```
+
+#### Option B: Cross-Platform Python Edition / 跨平台 Python 版（Windows & macOS）
 
 1. **Clone or Download / 下载源码或克隆仓库**：
 ```bash
@@ -114,7 +129,11 @@ python3 Cinetico_Encoder.py
 
 4. **Run Automated Tests / 运行自动化测试**：
 ```bash
+# Python tests / Python 测试
 python3 -m unittest discover -s tests -v
+
+# SwiftUI tests (macOS + Xcode) / SwiftUI 测试
+xcodebuild -project macOS_SwiftUI/CineticoEncoder.xcodeproj -scheme CineticoEncoder -configuration Debug CODE_SIGNING_ALLOWED=NO -only-testing:CineticoEncoderTests test
 ```
 
 

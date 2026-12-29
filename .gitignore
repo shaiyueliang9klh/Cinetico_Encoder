@@ -212,3 +212,9 @@ ffprobe.exe
 
 # macOS
 .DS_Store
+
+# Xcode (macOS_SwiftUI)
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+DerivedData/
